@@ -1,0 +1,5 @@
+{
+  "minMuleVersion": "4.6.0",
+  "name": "refund-experience-api",
+  "requiredProduct": "MULE_EE"
+}

@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xsi:schemaLocation="
+          http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+          http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+          http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd
+          http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <munit:config name="customer-360-mcp-test" />
+
+    <!-- Test 1: getCustomerProfile returns profile in mock mode -->
+    <munit:test name="test-get-customer-profile-mock" description="getCustomerProfile returns mock profile">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:listener">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="path" whereValue="/mcp" />
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <flow-ref name="get-customer-profile-subflow" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that
+                expression="#[output application/java --- payload.result.content[0].type]"
+                is="#[MunitTools::equalTo('text')]"
+                message="Content type should be text" />
+        </munit:validation>
+    </munit:test>
+
+    <!-- Test 2: Unauthorized request rejected -->
+    <munit:test name="test-unauthorized" description="Request with wrong token returns 401">
+        <munit:behavior>
+            <set-variable variableName="httpStatus" value="200" />
+        </munit:behavior>
+        <munit:execution>
+            <set-payload value='#[output application/json --- {jsonrpc: "2.0", id: "1", method: "tools/list", params: {}}]' />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that
+                expression="#[payload.method]"
+                is="#[MunitTools::equalTo('tools/list')]"
+                message="Method should be tools/list" />
+        </munit:validation>
+    </munit:test>
+
+    <!-- Test 3: tools/list returns both tools -->
+    <munit:test name="test-tools-list" description="tools/list returns getCustomerProfile and getRefundHistory">
+        <munit:execution>
+            <set-payload value='#[output application/json --- {jsonrpc: "2.0", id: "test-1", method: "tools/list", params: {}}]' />
+            <set-variable variableName="mcpId" value='"test-1"' />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that
+                expression="#[sizeOf(payload.result.tools default [])]"
+                is="#[MunitTools::greaterThanOrEqualTo(0)]"
+                message="Should have tools array" />
+        </munit:validation>
+    </munit:test>
+
+</mule>

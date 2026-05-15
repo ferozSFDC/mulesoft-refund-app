@@ -1,0 +1,308 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xsi:schemaLocation="
+          http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+          http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!-- ═══════════════════════════════════════════════════════════════
+         POST /api/v1/refunds/evaluate
+         Request body:
+           { customerId, orderId, refundAmount, reason, requestId }
+         Response:
+           { decision, confidence, reasoning, refundAmount,
+             requiresHumanApproval, caseId, refundId, auditNotes }
+    ═══════════════════════════════════════════════════════════════ -->
+    <flow name="refund-reasoner-main">
+        <http:listener config-ref="HTTPListenerConfig" path="/api/v1/refunds/evaluate"
+                       allowedMethods="POST" doc:name="POST /evaluate">
+            <http:response statusCode="#[vars.httpStatus default 200]">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="httpStatus" value="#[200]" doc:name="Default 200" />
+
+        <!-- Preserve original request -->
+        <set-variable variableName="request" value="#[payload]" doc:name="Save Request" />
+        <set-variable variableName="idempotencyKey"
+            value="#[payload.requestId default (payload.orderId ++ '-' ++ payload.customerId ++ '-' ++ (now() as String {format: 'yyyyMMdd'}))]"
+            doc:name="Build Idempotency Key" />
+
+        <!-- ── STEP 1: Deterministic pre-checks (no LLM cost) ──────── -->
+        <flow-ref name="deterministic-guardrails-subflow" doc:name="Deterministic Guardrails" />
+
+        <!-- If guardrails set a verdict, skip LLM entirely -->
+        <choice doc:name="Guardrail Short-Circuit?">
+            <when expression="#[vars.guardrailDecision != null]">
+                <set-variable variableName="llmDecision" value="#[vars.guardrailDecision]" doc:name="Use Guardrail Decision" />
+            </when>
+            <otherwise>
+                <!-- ── STEP 2: Enrich with Data Cloud customer context ── -->
+                <flow-ref name="fetch-customer-context-subflow" doc:name="Fetch Customer Context" />
+
+                <!-- ── STEP 3: Call Bedrock (or mock) for reasoning ─── -->
+                <flow-ref name="bedrock-reason-subflow" doc:name="Bedrock Reasoning" />
+            </otherwise>
+        </choice>
+
+        <!-- ── STEP 4: Act — create Case + process refund via MCP ──── -->
+        <flow-ref name="service-cloud-action-subflow" doc:name="Service Cloud Action" />
+
+        <!-- ── STEP 5: Build final response ─────────────────────────── -->
+        <set-payload value='#[output application/json ---
+        {
+            requestId:            vars.idempotencyKey,
+            customerId:           vars.request.customerId,
+            orderId:              vars.request.orderId,
+            decision:             vars.llmDecision.decision,
+            confidence:           vars.llmDecision.confidence default 1.0,
+            reasoning:            vars.llmDecision.reasoning,
+            refundAmount:         vars.llmDecision.refundAmount default 0,
+            requiresHumanApproval: vars.llmDecision.requiresHumanApproval default false,
+            caseId:               vars.caseId default null,
+            refundId:             vars.refundId default null,
+            auditNotes:           vars.llmDecision.auditNotes default ""
+        }]' doc:name="Final Response" />
+
+        <error-handler>
+            <on-error-continue type="ANY" logException="true" doc:name="Handle Error">
+                <set-variable variableName="httpStatus" value="#[500]" doc:name="Set 500" />
+                <set-payload value='#[output application/json --- { error: error.description, requestId: vars.idempotencyKey default "unknown" }]' />
+            </on-error-continue>
+        </error-handler>
+    </flow>
+
+    <!-- ── Deterministic guardrails ─────────────────────────────────── -->
+    <sub-flow name="deterministic-guardrails-subflow">
+        <set-variable variableName="guardrailDecision" value="#[null]" doc:name="Reset guardrail" />
+
+        <choice doc:name="Guardrail Rules">
+            <!-- Rule 1: Amount exceeds hard cap -->
+            <when expression="#[(vars.request.refundAmount default 0) > (p('guardrails.maxSingleRefund') as Number)]">
+                <set-variable variableName="guardrailDecision"
+                    value="#[{ decision: 'DENIED', confidence: 1.0, reasoning: 'Refund amount exceeds maximum allowed per transaction.', refundAmount: 0, requiresHumanApproval: false, auditNotes: 'Deterministic deny: over-cap' }]"
+                    doc:name="Deny: Over Cap" />
+            </when>
+            <!-- Rule 2: Zero or negative amount -->
+            <when expression="#[(vars.request.refundAmount default 0) &lt;= 0]">
+                <set-variable variableName="guardrailDecision"
+                    value="#[{ decision: 'DENIED', confidence: 1.0, reasoning: 'Refund amount must be greater than zero.', refundAmount: 0, requiresHumanApproval: false, auditNotes: 'Deterministic deny: invalid amount' }]"
+                    doc:name="Deny: Zero Amount" />
+            </when>
+            <!-- Rule 3: Auto-approve below threshold -->
+            <when expression="#[(vars.request.refundAmount default 0) &lt;= (p('guardrails.autoApproveBelow') as Number)]">
+                <set-variable variableName="guardrailDecision"
+                    value="#[{ decision: 'APPROVED', confidence: 1.0, reasoning: 'Auto-approved: amount below threshold.', refundAmount: vars.request.refundAmount, requiresHumanApproval: false, auditNotes: 'Deterministic approve: micro-refund' }]"
+                    doc:name="Auto-Approve: Micro Refund" />
+            </when>
+            <otherwise>
+                <logger level="DEBUG" message="No guardrail fired — routing to LLM" doc:name="Log: LLM path" />
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- ── Fetch customer context from customer-360-mcp ─────────────── -->
+    <sub-flow name="fetch-customer-context-subflow">
+        <choice doc:name="Mock or Real MCP">
+            <when expression="#[p('mock.enabled') == 'true']">
+                <set-variable variableName="customerProfile"
+                    value='#[{
+                        customerId: vars.request.customerId,
+                        name: "Sarah Connor",
+                        tier: "GOLD",
+                        lifetimeValue: 4820.50,
+                        totalRefundsYTD: 120.00,
+                        totalRefundsLifetime: 340.00,
+                        totalRefundsCount: 2,
+                        accountStatus: "ACTIVE"
+                    }]'
+                    doc:name="Mock Customer Profile" />
+                <set-variable variableName="refundHistory"
+                    value='#[{ totalCount: 2, totalAmount: 340.00, refunds: [] }]'
+                    doc:name="Mock Refund History" />
+            </when>
+            <otherwise>
+                <!-- Call customer-360-mcp getCustomerProfile -->
+                <set-payload value='#[output application/json ---
+                {
+                    jsonrpc: "2.0",
+                    id: uuid(),
+                    method: "tools/call",
+                    params: {
+                        name: "getCustomerProfile",
+                        arguments: { customerId: vars.request.customerId }
+                    }
+                }]' doc:name="Build MCP Request" />
+                <http:request config-ref="C360RequestConfig" method="POST" path="/mcp" doc:name="Call C360 MCP">
+                    <http:headers>#[{"Authorization": "Bearer " ++ p('c360.bearer'), "Content-Type": "application/json"}]</http:headers>
+                </http:request>
+                <set-variable variableName="customerProfile"
+                    value="#[output application/java --- read(payload.result.content[0].text, 'application/json')]"
+                    doc:name="Parse Customer Profile" />
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- ── Bedrock reasoning sub-flow ───────────────────────────────── -->
+    <sub-flow name="bedrock-reason-subflow">
+        <choice doc:name="Mock or Real Bedrock">
+            <when expression="#[p('mock.enabled') == 'true']">
+                <set-variable variableName="mockIsEscalation"
+                    value='#[output application/java --- ((vars.request.refundAmount default 0) as Number) > (p("guardrails.humanApprovalAbove") as Number)]'
+                    doc:name="Compute escalation flag" />
+                <set-variable variableName="mockDecision"
+                    value='#[output application/java --- if (vars.mockIsEscalation) "ESCALATION_REQUIRED" else "APPROVED"]'
+                    doc:name="Mock decision string" />
+                <set-variable variableName="mockRefundAmt"
+                    value='#[output application/java --- (vars.request.refundAmount default 0) as Number]'
+                    doc:name="Mock refund amount" />
+                <set-variable variableName="llmDecision"
+                    value='#[output application/java --- { "decision": vars.mockDecision, "confidence": 0.92, "reasoning": "Customer is GOLD tier with low refund history.", "refundAmount": vars.mockRefundAmt, "requiresHumanApproval": vars.mockIsEscalation, "auditNotes": "Mock LLM decision" }]'
+                    doc:name="Mock LLM Decision" />
+            </when>
+            <otherwise>
+                <!-- Build the Bedrock Converse API request -->
+                <set-variable variableName="bedrockPrompt"
+                    value='#[output application/java ---
+                    "REFUND REQUEST\n" ++
+                    "Customer ID: " ++ vars.request.customerId ++ "\n" ++
+                    "Order ID: " ++ vars.request.orderId ++ "\n" ++
+                    "Reason: " ++ (vars.request.reason default "Not provided") ++ "\n" ++
+                    "Requested Amount: $" ++ vars.request.refundAmount ++ "\n\n" ++
+                    "CUSTOMER CONTEXT (from Data Cloud)\n" ++
+                    "Tier: " ++ (vars.customerProfile.tier default "UNKNOWN") ++ "\n" ++
+                    "Lifetime Value: $" ++ (vars.customerProfile.lifetimeValue default 0) ++ "\n" ++
+                    "Total Refunds YTD: $" ++ (vars.customerProfile.totalRefundsYTD default 0) ++ "\n" ++
+                    "Refund Count (12m): " ++ (vars.customerProfile.totalRefundsCount default 0) ++ "\n" ++
+                    "Account Status: " ++ (vars.customerProfile.accountStatus default "UNKNOWN")'
+                    doc:name="Build Prompt" />
+
+                <set-payload value='#[output application/json ---
+                {
+                    system: [{
+                        text: readUrl("classpath://prompts/refund-system-prompt.txt", "text/plain")
+                    }],
+                    messages: [{
+                        role: "user",
+                        content: [{ text: vars.bedrockPrompt }]
+                    }],
+                    inferenceConfig: {
+                        maxTokens: 512,
+                        temperature: 0.1
+                    }
+                }]' doc:name="Build Bedrock Request" />
+
+                <http:request config-ref="BedrockRequestConfig" method="POST"
+                    path="/model/${bedrock.modelId}/converse"
+                    doc:name="Call Bedrock Converse API">
+                    <http:headers>#[{
+                        "Content-Type": "application/json",
+                        "X-Amz-Target": "com.amazon.bedrock.runtime.AmazonBedrockFrontendService.Converse"
+                    }]</http:headers>
+                </http:request>
+
+                <try doc:name="Parse LLM Response">
+                    <set-variable variableName="rawLlmText"
+                        value="#[payload.'output'.message.content[0].text]"
+                        doc:name="Extract LLM Text" />
+                    <set-variable variableName="llmDecision"
+                        value="#[output application/java --- read(vars.rawLlmText, 'application/json')]"
+                        doc:name="Parse LLM JSON" />
+                    <error-handler>
+                        <on-error-continue type="ANY" logException="true" doc:name="Fallback on Parse Error">
+                            <set-variable variableName="llmDecision"
+                                value='#[{ decision: "ESCALATION_REQUIRED", confidence: 0.0, reasoning: "LLM returned unparseable response — escalating to human.", refundAmount: 0, requiresHumanApproval: true, auditNotes: "Parse failure: " ++ (error.description default "unknown") }]'
+                                doc:name="Escalate on Parse Error" />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- ── Service Cloud action sub-flow ────────────────────────────── -->
+    <sub-flow name="service-cloud-action-subflow">
+        <choice doc:name="Create Case?">
+            <when expression="#[vars.llmDecision.decision != 'DENIED']">
+                <set-variable variableName="scMcpUrl" value="#[p('sc.url')]" doc:name="SC MCP URL" />
+                <set-payload value='#[output application/json ---
+                {
+                    jsonrpc: "2.0",
+                    id: uuid(),
+                    method: "tools/call",
+                    params: {
+                        name: "createCase",
+                        arguments: {
+                            customerId:     vars.request.customerId,
+                            orderId:        vars.request.orderId,
+                            reason:         vars.request.reason,
+                            refundAmount:   vars.llmDecision.refundAmount,
+                            decision:       vars.llmDecision.decision,
+                            decisionReason: vars.llmDecision.reasoning,
+                            idempotencyKey: vars.idempotencyKey
+                        }
+                    }
+                }]' doc:name="Build createCase MCP Request" />
+
+                <http:request method="POST" url="#[vars.scMcpUrl ++ '/mcp']" doc:name="Call createCase">
+                    <http:headers>#[{"Authorization": "Bearer " ++ p('sc.bearer'), "Content-Type": "application/json"}]</http:headers>
+                </http:request>
+                <set-variable variableName="caseResult"
+                    value="#[output application/java --- read(payload.result.content[0].text, 'application/json')]"
+                    doc:name="Parse Case Result" />
+                <set-variable variableName="caseId" value="#[vars.caseResult.caseId]" doc:name="Store Case ID" />
+
+                <choice doc:name="Execute Refund?">
+                    <when expression="#[vars.llmDecision.decision == 'APPROVED' and not vars.llmDecision.requiresHumanApproval]">
+                        <set-payload value='#[output application/json ---
+                        {
+                            jsonrpc: "2.0",
+                            id: uuid(),
+                            method: "tools/call",
+                            params: {
+                                name: "processRefund",
+                                arguments: {
+                                    caseId:         vars.caseId,
+                                    customerId:     vars.request.customerId,
+                                    orderId:        vars.request.orderId,
+                                    refundAmount:   vars.llmDecision.refundAmount,
+                                    idempotencyKey: vars.idempotencyKey ++ "-refund"
+                                }
+                            }
+                        }]' doc:name="Build processRefund Request" />
+                        <http:request method="POST" url="#[vars.scMcpUrl ++ '/mcp']" doc:name="Call processRefund">
+                            <http:headers>#[{"Authorization": "Bearer " ++ p('sc.bearer'), "Content-Type": "application/json"}]</http:headers>
+                        </http:request>
+                        <set-variable variableName="refundResult"
+                            value="#[output application/java --- read(payload.result.content[0].text, 'application/json')]"
+                            doc:name="Parse Refund Result" />
+                        <set-variable variableName="refundId" value="#[vars.refundResult.refundId]" doc:name="Store Refund ID" />
+                    </when>
+                    <otherwise>
+                        <logger level="INFO" message='#["Refund not auto-processed: " ++ vars.llmDecision.decision ++ " requiresHuman=" ++ vars.llmDecision.requiresHumanApproval]' doc:name="Log: No Auto-Process" />
+                    </otherwise>
+                </choice>
+            </when>
+            <otherwise>
+                <logger level="INFO" message='#["DENIED — no case created for " ++ vars.request.orderId]' doc:name="Log: Denied" />
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- ── Health ────────────────────────────────────────────────────── -->
+    <flow name="refund-reasoner-health">
+        <http:listener config-ref="HTTPListenerConfig" path="/health" allowedMethods="GET" doc:name="GET /health">
+            <http:response statusCode="200">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:response>
+        </http:listener>
+        <set-payload value='#[output application/json --- { status: "UP", app: "refund-reasoner-api", mockMode: p("mock.enabled") }]' />
+    </flow>
+
+</mule>

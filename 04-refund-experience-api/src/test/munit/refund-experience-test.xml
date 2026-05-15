@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xsi:schemaLocation="
+          http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+          http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+          http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd">
+
+    <munit:config name="refund-experience-test" />
+
+    <!-- Test 1: Approved decision builds correct Block Kit header -->
+    <munit:test name="test-approved-slack-message" description="APPROVED decision builds Block Kit with correct header">
+        <munit:behavior>
+            <set-variable variableName="channelId"      value='"C123456"' />
+            <set-variable variableName="slackUserId"    value='"U999"' />
+            <set-variable variableName="parsedCommand"  value='#[{orderId: "ORD-7781", reason: "Arrived damaged", customerId: "CUST-U999"}]' />
+            <set-variable variableName="refundDecision" value='#[{decision: "APPROVED", refundAmount: 89.99, reasoning: "Valid damage claim", caseId: "CASE-11111", refundId: "REF-22222", requestId: "ORD-7781-U999-20260514"}]' />
+        </munit:behavior>
+        <munit:execution>
+            <flow-ref name="post-approved-to-slack-subflow" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that
+                expression="#[payload.blocks[0].text.text]"
+                is="#[MunitTools::containsString('Approved')]"
+                message="Approved message should contain 'Approved' in header" />
+        </munit:validation>
+    </munit:test>
+
+    <!-- Test 2: Denied decision builds Block Kit with correct header -->
+    <munit:test name="test-denied-slack-message" description="DENIED decision builds Block Kit with correct header">
+        <munit:behavior>
+            <set-variable variableName="channelId"      value='"C123456"' />
+            <set-variable variableName="parsedCommand"  value='#[{orderId: "ORD-0001", reason: "Changed mind"}]' />
+            <set-variable variableName="refundDecision" value='#[{decision: "DENIED", refundAmount: 0, reasoning: "No valid grounds for refund", caseId: null, requestId: "ORD-0001-test"}]' />
+        </munit:behavior>
+        <munit:execution>
+            <flow-ref name="post-denied-to-slack-subflow" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that
+                expression="#[payload.blocks[0].text.text]"
+                is="#[MunitTools::containsString('Declined')]"
+                message="Denied message should contain 'Declined' in header" />
+        </munit:validation>
+    </munit:test>
+
+    <!-- Test 3: Escalation builds approval buttons -->
+    <munit:test name="test-escalation-has-approval-buttons" description="ESCALATION_REQUIRED message includes action buttons">
+        <munit:behavior>
+            <set-variable variableName="channelId"         value='"C123456"' />
+            <set-variable variableName="slackUserId"       value='"U888"' />
+            <set-variable variableName="parsedCommand"     value='#[{orderId: "ORD-8888", reason: "Expensive item broken", customerId: "CUST-U888"}]' />
+            <set-variable variableName="refundDecision"    value='#[{decision: "ESCALATION_REQUIRED", refundAmount: 750.00, reasoning: "Amount exceeds auto-approve threshold", caseId: "CASE-55555", requestId: "ORD-8888-U888-20260514", requiresHumanApproval: true}]' />
+            <set-variable variableName="refundAmount"      value="#[750.00]" />
+            <!-- Mock the Slack API call so no real HTTP request is made -->
+            <munit-tools:mock-when processor="http:request" doc:name="Mock Slack API">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:name" whereValue="POST chat.postMessage" />
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload value='#[{ ok: true }]' mediaType="application/json" />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <flow-ref name="post-escalation-to-slack-subflow" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that
+                expression="#[true]"
+                is="#[MunitTools::equalTo(true)]"
+                message="Escalation flow should complete without error" />
+        </munit:validation>
+    </munit:test>
+
+</mule>

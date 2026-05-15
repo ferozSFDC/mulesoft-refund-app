@@ -1,0 +1,5 @@
+{
+  "minMuleVersion": "4.6.0",
+  "name": "service-cloud-mcp",
+  "requiredProduct": "MULE_EE"
+}

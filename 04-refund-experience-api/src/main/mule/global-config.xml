@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xsi:schemaLocation="
+          http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+          http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <configuration-properties file="config.yaml" doc:name="Config" />
+
+    <http:listener-config name="HTTPListenerConfig" doc:name="HTTP Listener Config">
+        <http:listener-connection host="0.0.0.0" port="8081" />
+    </http:listener-config>
+
+    <!-- Slack API -->
+    <http:request-config name="SlackRequestConfig" doc:name="Slack API Client">
+        <http:request-connection protocol="HTTPS" host="slack.com" port="443" />
+    </http:request-config>
+
+    <!-- Refund Reasoner Process API -->
+    <http:request-config name="ReasonerRequestConfig" doc:name="Reasoner API Client">
+        <http:request-connection protocol="HTTP" host="localhost" port="8083" />
+    </http:request-config>
+
+</mule>

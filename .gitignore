@@ -1,0 +1,25 @@
+# Build artifacts
+target/
+*.jar
+*.war
+
+# IDE
+.idea/
+*.iml
+.project
+.classpath
+.settings/
+*.code-workspace
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Anypoint Studio
+.mule/
+studio-settings.xml
+
+# Secrets — never commit
+*.env
+deploy.properties
+deploy-config.properties

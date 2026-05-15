@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xsi:schemaLocation="
+          http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+          http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <configuration-properties file="config.yaml" doc:name="Config" />
+
+    <http:listener-config name="HTTPListenerConfig" doc:name="HTTP Listener Config">
+        <http:listener-connection host="0.0.0.0" port="${http.port}" />
+    </http:listener-config>
+
+    <!-- HTTP client for the customer-360-mcp System API -->
+    <http:request-config name="C360RequestConfig" doc:name="C360 MCP Client">
+        <http:request-connection protocol="HTTP" host="#[p('c360.url') replace 'http://' with '' splitBy ':' [0]]"
+                                 port="#[((p('c360.url') splitBy ':')[2]) default '8081']" />
+    </http:request-config>
+
+    <!-- HTTP client for AWS Bedrock Runtime -->
+    <http:request-config name="BedrockRequestConfig" doc:name="Bedrock Client">
+        <http:request-connection protocol="HTTPS"
+                                 host="bedrock-runtime.${bedrock.region}.amazonaws.com"
+                                 port="443" />
+    </http:request-config>
+
+</mule>

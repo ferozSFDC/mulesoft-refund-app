@@ -1,0 +1,5 @@
+{
+  "minMuleVersion": "4.6.0",
+  "name": "customer-360-mcp",
+  "requiredProduct": "MULE_EE"
+}

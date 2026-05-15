@@ -1,0 +1,348 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xsi:schemaLocation="
+          http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+          http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!-- ═══════════════════════════════════════════════════════════════
+         POST /slack/events
+         Handles Slack /refund slash command.
+         Slash command format: /refund order #ORD-1234 [reason text]
+         Slack requires a 200 response within 3 seconds.
+         We return an immediate acknowledgement then process async.
+    ═══════════════════════════════════════════════════════════════ -->
+    <flow name="slack-slash-command">
+        <http:listener config-ref="HTTPListenerConfig" path="/slack/events"
+                       allowedMethods="POST" doc:name="POST /slack/events">
+            <http:response statusCode="200">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:response>
+            <http:error-response statusCode="200">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <!-- Save raw body for async processing before responding -->
+        <set-variable variableName="slashPayload" value="#[payload]" doc:name="Save Slash Payload" />
+
+        <!-- Parse url-encoded Slack payload -->
+        <set-variable variableName="commandText"    value="#[payload.text default '']"         doc:name="text" />
+        <set-variable variableName="slackUserId"    value="#[payload.user_id default '']"       doc:name="user_id" />
+        <set-variable variableName="channelId"      value="#[payload.channel_id default '']"    doc:name="channel_id" />
+        <set-variable variableName="responseUrl"    value="#[payload.response_url default '']"  doc:name="response_url" />
+
+        <!-- Async processing in background — fires before response is sent -->
+        <async doc:name="Async Refund Processing">
+            <flow-ref name="process-refund-async-flow" doc:name="Process Refund Async" />
+        </async>
+
+        <!-- Immediate ACK to Slack (must be < 3 seconds) -->
+        <set-payload value='#[output application/json ---
+        {
+            response_type: "ephemeral",
+            text: ":hourglass: Processing your refund request... I will post the result in this channel shortly."
+        }]' doc:name="Immediate ACK" />
+    </flow>
+
+    <!-- ── Async processing flow ─────────────────────────────────────── -->
+    <flow name="process-refund-async-flow">
+
+        <!-- Parse the slash command text: "order #ORD-7781 it arrived damaged" -->
+        <set-variable variableName="cmdParts" value="#[vars.commandText splitBy ' ']" doc:name="Split command" />
+        <set-variable variableName="cmdOrderId"
+            value="#[((vars.cmdParts filter ($ matches /^#?ORD-\w+/))[0] default 'UNKNOWN') replace '#' with '']"
+            doc:name="Extract orderId" />
+        <set-variable variableName="cmdReason"
+            value="#[(vars.cmdParts filter (not ($ matches /^(order|#?ORD-\w+)$/)) filter (lower($) != 'order')) joinBy ' ']"
+            doc:name="Extract reason" />
+        <set-variable variableName="parsedCommand"
+            value='#[output application/java ---
+            {
+                orderId:    if (vars.cmdOrderId != "") vars.cmdOrderId else "UNKNOWN",
+                reason:     if (vars.cmdReason != "") vars.cmdReason else "No reason provided",
+                customerId: "CUST-" ++ (vars.slackUserId default "UNKNOWN")
+            }]'
+            doc:name="Build parsedCommand" />
+
+        <!-- Default refund amount — in production, look up order total from Data Cloud -->
+        <set-variable variableName="refundAmount" value="#[99.99]" doc:name="Default Refund Amount" />
+
+        <!-- Call the Refund Reasoner Process API -->
+        <set-payload value='#[output application/json ---
+        {
+            customerId:   vars.parsedCommand.customerId,
+            orderId:      vars.parsedCommand.orderId,
+            refundAmount: vars.refundAmount,
+            reason:       vars.parsedCommand.reason,
+            requestId:    vars.parsedCommand.orderId ++ "-" ++ vars.slackUserId ++ "-" ++ (now() as String {format: "yyyyMMdd"})
+        }]' doc:name="Build Reasoner Request" />
+
+        <http:request config-ref="ReasonerRequestConfig" method="POST"
+                      path="/api/v1/refunds/evaluate" doc:name="Call Refund Reasoner">
+            <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            <http:response-validator>
+                <http:success-status-code-validator values="200" />
+            </http:response-validator>
+        </http:request>
+
+        <set-variable variableName="refundDecision" value="#[payload]" doc:name="Store Decision" />
+
+        <!-- Route result to appropriate Slack message builder -->
+        <choice doc:name="Route by Decision">
+            <when expression='#[vars.refundDecision.decision == "APPROVED"]'>
+                <flow-ref name="post-approved-to-slack-subflow" doc:name="Post Approved" />
+            </when>
+            <when expression='#[vars.refundDecision.decision == "ESCALATION_REQUIRED"]'>
+                <flow-ref name="post-escalation-to-slack-subflow" doc:name="Post Escalation" />
+            </when>
+            <otherwise>
+                <flow-ref name="post-denied-to-slack-subflow" doc:name="Post Denied" />
+            </otherwise>
+        </choice>
+
+        <error-handler>
+            <on-error-continue type="ANY" logException="true">
+                <flow-ref name="post-error-to-slack-subflow" doc:name="Post Error to Slack" />
+            </on-error-continue>
+        </error-handler>
+    </flow>
+
+    <!-- ── Post APPROVED result to Slack ──────────────────────────── -->
+    <sub-flow name="post-approved-to-slack-subflow">
+        <set-payload value='#[output application/json ---
+        {
+            channel: vars.channelId,
+            text: "✅ Refund Approved",
+            blocks: [
+                {
+                    "type": "header",
+                    text: { "type": "plain_text", text: "✅ Refund Approved", emoji: true }
+                },
+                {
+                    "type": "section",
+                    fields: [
+                        { "type": "mrkdwn", text: "*Order:*\n" ++ vars.parsedCommand.orderId },
+                        { "type": "mrkdwn", text: "*Amount:*\n$" ++ vars.refundDecision.refundAmount },
+                        { "type": "mrkdwn", text: "*Case ID:*\n" ++ (vars.refundDecision.caseId default "N/A") },
+                        { "type": "mrkdwn", text: "*Refund ID:*\n" ++ (vars.refundDecision.refundId default "N/A") }
+                    ]
+                },
+                {
+                    "type": "section",
+                    text: { "type": "mrkdwn", text: "*Reason:* " ++ vars.refundDecision.reasoning }
+                },
+                {
+                    "type": "context",
+                    elements: [{ "type": "mrkdwn", text: "⏱ Credit in 3–5 business days • Request ID: " ++ (vars.refundDecision.requestId default "") }]
+                }
+            ]
+        }]' doc:name="Build Approved Block Kit" />
+        <flow-ref name="call-slack-post-message-subflow" doc:name="Post to Slack" />
+    </sub-flow>
+
+    <!-- ── Post ESCALATION result to Slack + approval channel ──────── -->
+    <sub-flow name="post-escalation-to-slack-subflow">
+        <!-- Notify the requester -->
+        <set-payload value='#[output application/json ---
+        {
+            channel: vars.channelId,
+            text: "⏳ Refund Pending Manager Approval",
+            blocks: [
+                {
+                    "type": "header",
+                    text: { "type": "plain_text", text: "⏳ Refund Pending Manager Approval", emoji: true }
+                },
+                {
+                    "type": "section",
+                    text: { "type": "mrkdwn", text: "Your refund request for *" ++ vars.parsedCommand.orderId ++ "* ($" ++ vars.refundDecision.refundAmount ++ ") requires manager approval due to the amount. You will be notified once a decision is made." }
+                },
+                {
+                    "type": "context",
+                    elements: [{ "type": "mrkdwn", text: "Case ID: " ++ (vars.refundDecision.caseId default "pending") }]
+                }
+            ]
+        }]' doc:name="Build Escalation Notification" />
+        <flow-ref name="call-slack-post-message-subflow" doc:name="Notify Requester" />
+
+        <!-- Post approval request to manager channel -->
+        <set-payload value='#[output application/json ---
+        {
+            channel: p("slack.approvalChannelId"),
+            text: "🔔 Refund Approval Required",
+            blocks: [
+                {
+                    "type": "header",
+                    text: { "type": "plain_text", text: "🔔 Refund Approval Required", emoji: true }
+                },
+                {
+                    "type": "section",
+                    fields: [
+                        { "type": "mrkdwn", text: "*Requested by:*\n&lt;@" ++ vars.slackUserId ++ ">" },
+                        { "type": "mrkdwn", text: "*Order:*\n" ++ vars.parsedCommand.orderId },
+                        { "type": "mrkdwn", text: "*Amount:*\n$" ++ vars.refundDecision.refundAmount },
+                        { "type": "mrkdwn", text: "*Case ID:*\n" ++ (vars.refundDecision.caseId default "N/A") }
+                    ]
+                },
+                {
+                    "type": "section",
+                    text: { "type": "mrkdwn", text: "*Reason:* " ++ vars.parsedCommand.reason }
+                },
+                {
+                    "type": "section",
+                    text: { "type": "mrkdwn", text: "*AI Assessment:* " ++ vars.refundDecision.reasoning }
+                },
+                {
+                    "type": "actions",
+                    elements: [
+                        {
+                            "type": "button",
+                            text: { "type": "plain_text", text: "✅ Approve", emoji: true },
+                            style: "primary",
+                            action_id: "approve_refund",
+                            value: vars.refundDecision.requestId default vars.parsedCommand.orderId
+                        },
+                        {
+                            "type": "button",
+                            text: { "type": "plain_text", text: "❌ Deny", emoji: true },
+                            style: "danger",
+                            action_id: "deny_refund",
+                            value: vars.refundDecision.requestId default vars.parsedCommand.orderId
+                        }
+                    ]
+                }
+            ]
+        }]' doc:name="Build Manager Approval Block Kit" />
+        <flow-ref name="call-slack-post-message-subflow" doc:name="Post to Manager Channel" />
+    </sub-flow>
+
+    <!-- ── Post DENIED result to Slack ────────────────────────────── -->
+    <sub-flow name="post-denied-to-slack-subflow">
+        <set-payload value='#[output application/json ---
+        {
+            channel: vars.channelId,
+            text: "❌ Refund Request Declined",
+            blocks: [
+                {
+                    "type": "header",
+                    text: { "type": "plain_text", text: "❌ Refund Request Declined", emoji: true }
+                },
+                {
+                    "type": "section",
+                    text: {
+                        "type": "mrkdwn",
+                        text: "We are unable to process your refund for *" ++ vars.parsedCommand.orderId ++ "* at this time.\n\n*Reason:* " ++ vars.refundDecision.reasoning
+                    }
+                },
+                {
+                    "type": "section",
+                    text: { "type": "mrkdwn", text: "If you believe this is an error, please contact our support team or reply in this channel." }
+                },
+                {
+                    "type": "context",
+                    elements: [{ "type": "mrkdwn", text: "Case ID: " ++ (vars.refundDecision.caseId default "N/A") ++ " • Request ID: " ++ (vars.refundDecision.requestId default "") }]
+                }
+            ]
+        }]' doc:name="Build Denied Block Kit" />
+        <flow-ref name="call-slack-post-message-subflow" doc:name="Post Denied to Slack" />
+    </sub-flow>
+
+    <!-- ── Post error fallback to Slack ───────────────────────────── -->
+    <sub-flow name="post-error-to-slack-subflow">
+        <set-payload value='#[output application/json ---
+        {
+            channel: vars.channelId,
+            text: "⚠️ Refund processing encountered an error. Your request has been logged for manual review. Case will be created by a support agent within 1 business day."
+        }]' doc:name="Build Error Message" />
+        <flow-ref name="call-slack-post-message-subflow" doc:name="Post Error" />
+    </sub-flow>
+
+    <!-- ── Shared: call Slack chat.postMessage ─────────────────────── -->
+    <sub-flow name="call-slack-post-message-subflow">
+        <http:request config-ref="SlackRequestConfig" method="POST"
+                      path="/api/chat.postMessage" doc:name="POST chat.postMessage">
+            <http:headers>#[{
+                "Authorization": "Bearer " ++ p("slack.botToken"),
+                "Content-Type": "application/json; charset=utf-8"
+            }]</http:headers>
+        </http:request>
+        <logger level="DEBUG" message='#["Slack API response: " ++ write(payload, "application/json")]' doc:name="Log Slack Response" />
+    </sub-flow>
+
+    <!-- ═══════════════════════════════════════════════════════════════
+         POST /slack/interactions
+         Handles interactive component callbacks (Approve / Deny buttons)
+    ═══════════════════════════════════════════════════════════════ -->
+    <flow name="slack-interaction-handler">
+        <http:listener config-ref="HTTPListenerConfig" path="/slack/interactions"
+                       allowedMethods="POST" doc:name="POST /slack/interactions">
+            <http:response statusCode="200">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:response>
+        </http:listener>
+
+        <!-- Slack sends payload as url-encoded: payload=<url-encoded JSON> -->
+        <set-variable variableName="interactionPayload"
+            value="#[output application/java --- read(payload.payload, 'application/json')]"
+            doc:name="Parse Interaction Payload" />
+
+        <set-variable variableName="actionId"
+            value="#[vars.interactionPayload.actions[0].action_id default 'unknown']"
+            doc:name="Extract Action ID" />
+        <set-variable variableName="requestId"
+            value="#[vars.interactionPayload.actions[0].value default 'unknown']"
+            doc:name="Extract Request ID" />
+        <set-variable variableName="approverId"
+            value="#[vars.interactionPayload.user.id default 'unknown']"
+            doc:name="Extract Approver ID" />
+
+        <!-- Async: update original message and post result -->
+        <async doc:name="Async Approval Processing">
+            <choice doc:name="Approve or Deny?">
+                <when expression='#[vars.actionId == "approve_refund"]'>
+                    <flow-ref name="handle-manager-approval-subflow" doc:name="Handle Approval" />
+                </when>
+                <otherwise>
+                    <flow-ref name="handle-manager-denial-subflow" doc:name="Handle Denial" />
+                </otherwise>
+            </choice>
+        </async>
+
+        <!-- ACK immediately -->
+        <set-payload value='#[output application/json --- { text: "Processing your decision..." }]' doc:name="ACK" />
+    </flow>
+
+    <!-- ── Manager approved ─────────────────────────────────────────── -->
+    <sub-flow name="handle-manager-approval-subflow">
+        <set-variable variableName="channelId" value="#[p('slack.approvalChannelId')]" doc:name="Set channel" />
+        <set-payload value='#[output application/json ---
+        {
+            channel: p("slack.approvalChannelId"),
+            text: "✅ Refund *" ++ vars.requestId ++ "* approved by &lt;@" ++ vars.approverId ++ ">. Processing payment..."
+        }]' doc:name="Build Approval Confirmation" />
+        <flow-ref name="call-slack-post-message-subflow" doc:name="Post Approval Confirmation" />
+    </sub-flow>
+
+    <!-- ── Manager denied ───────────────────────────────────────────── -->
+    <sub-flow name="handle-manager-denial-subflow">
+        <set-payload value='#[output application/json ---
+        {
+            channel: p("slack.approvalChannelId"),
+            text: "❌ Refund *" ++ vars.requestId ++ "* denied by &lt;@" ++ vars.approverId ++ ">."
+        }]' doc:name="Build Denial Confirmation" />
+        <flow-ref name="call-slack-post-message-subflow" doc:name="Post Denial Confirmation" />
+    </sub-flow>
+
+    <!-- ── Health ────────────────────────────────────────────────────── -->
+    <flow name="refund-experience-health">
+        <http:listener config-ref="HTTPListenerConfig" path="/health" allowedMethods="GET" doc:name="GET /health">
+            <http:response statusCode="200">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:response>
+        </http:listener>
+        <set-payload value='#[output application/json --- { status: "UP", app: "refund-experience-api", version: "1.0.0" }]' />
+    </flow>
+
+</mule>

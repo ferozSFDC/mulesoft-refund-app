@@ -1,0 +1,10 @@
+http:
+  port: "8084"
+
+slack:
+  signingSecret: "CHANGE_ME"
+  botToken: "xoxb-CHANGE_ME"
+  approvalChannelId: "CHANGE_ME"
+
+reasoner:
+  url: "http://localhost:8083"

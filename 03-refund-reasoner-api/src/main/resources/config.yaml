@@ -1,0 +1,28 @@
+http:
+  port: "8083"
+
+mock:
+  enabled: "true"
+
+c360:
+  url: "CHANGE_ME"
+  bearer: "CHANGE_ME"
+
+sc:
+  url: "CHANGE_ME"
+  bearer: "CHANGE_ME"
+
+bedrock:
+  region: "us-east-1"
+  modelId: "anthropic.claude-3-5-sonnet-20240620-v1:0"
+  accessKeyId: "CHANGE_ME"
+  secretAccessKey: "CHANGE_ME"
+  endpoint: "https://bedrock-runtime.us-east-1.amazonaws.com"
+
+# Deterministic guardrails — no LLM call needed for these
+guardrails:
+  maxSingleRefund: "1000"
+  maxRefundsPerDayPerCustomer: "5"
+  maxRefundYTDThreshold: "500"
+  autoApproveBelow: "50"
+  humanApprovalAbove: "500"

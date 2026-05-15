@@ -1,0 +1,248 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xsi:schemaLocation="
+          http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+          http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+          http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+    <!-- ═══════════════════════════════════════════════════════════════
+         MCP JSON-RPC endpoint  POST /mcp
+         Tools: createCase, processRefund
+         Idempotency: every mutating operation accepts an idempotencyKey.
+    ═══════════════════════════════════════════════════════════════ -->
+    <flow name="service-cloud-mcp-main">
+        <http:listener config-ref="HTTPListenerConfig" path="/mcp" allowedMethods="POST" doc:name="POST /mcp">
+            <http:response statusCode="#[vars.httpStatus default 200]">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:response>
+        </http:listener>
+
+        <set-variable variableName="httpStatus" value="#[200]" doc:name="Default 200" />
+
+        <!-- Bearer token validation -->
+        <choice doc:name="Validate Bearer Token">
+            <when expression="#[attributes.headers.'authorization' != ('Bearer ' ++ p('mcp.bearer'))]">
+                <set-variable variableName="httpStatus" value="#[401]" doc:name="Set 401" />
+                <set-payload value='#[output application/json --- {jsonrpc: "2.0", id: payload.id default null, error: {code: -32000, message: "Unauthorized"}}]' />
+                <raise-error type="APP:UNAUTHORIZED" description="Invalid token" />
+            </when>
+        </choice>
+
+        <choice doc:name="Route MCP Method">
+
+            <when expression='#[payload.method == "initialize"]'>
+                <set-payload value='#[output application/json ---
+                {
+                    jsonrpc: "2.0", id: payload.id,
+                    result: {
+                        protocolVersion: "2024-11-05",
+                        capabilities: { tools: { listChanged: false } },
+                        serverInfo: { name: "service-cloud-mcp", version: "1.0.0" }
+                    }
+                }]' doc:name="Initialize" />
+            </when>
+
+            <when expression='#[payload.method == "tools/list"]'>
+                <set-payload value='#[output application/json ---
+                {
+                    jsonrpc: "2.0", id: payload.id,
+                    result: {
+                        tools: [
+                            {
+                                name: "createCase",
+                                description: "Create a Service Cloud Case for a refund request. Returns the Case ID. Idempotent — repeated calls with the same idempotencyKey return the original Case.",
+                                inputSchema: {
+                                    "type": "object",
+                                    properties: {
+                                        customerId:     { "type": "string" },
+                                        orderId:        { "type": "string" },
+                                        reason:         { "type": "string" },
+                                        refundAmount:   { "type": "number" },
+                                        decision:       { "type": "string", "enum": ["APPROVED", "DENIED", "ESCALATION_REQUIRED"] },
+                                        decisionReason: { "type": "string" },
+                                        idempotencyKey: { "type": "string", description: "Unique key — use orderId-customerId-date" }
+                                    },
+                                    required: ["customerId", "orderId", "reason", "decision", "idempotencyKey"]
+                                }
+                            },
+                            {
+                                name: "processRefund",
+                                description: "Process (execute) an approved refund and update the Case status. Idempotent — same idempotencyKey returns the original result without re-processing.",
+                                inputSchema: {
+                                    "type": "object",
+                                    properties: {
+                                        caseId:         { "type": "string" },
+                                        customerId:     { "type": "string" },
+                                        orderId:        { "type": "string" },
+                                        refundAmount:   { "type": "number" },
+                                        idempotencyKey: { "type": "string" }
+                                    },
+                                    required: ["caseId", "customerId", "orderId", "refundAmount", "idempotencyKey"]
+                                }
+                            }
+                        ]
+                    }
+                }]' doc:name="Tools List" />
+            </when>
+
+            <when expression='#[payload.method == "tools/call" and payload.params.name == "createCase"]'>
+                <set-variable variableName="args"   value="#[payload.params.arguments]" doc:name="Set args" />
+                <set-variable variableName="mcpId"  value="#[payload.id]"               doc:name="Set mcpId" />
+                <flow-ref name="create-case-subflow" doc:name="Create Case" />
+            </when>
+
+            <when expression='#[payload.method == "tools/call" and payload.params.name == "processRefund"]'>
+                <set-variable variableName="args"   value="#[payload.params.arguments]" doc:name="Set args" />
+                <set-variable variableName="mcpId"  value="#[payload.id]"               doc:name="Set mcpId" />
+                <flow-ref name="process-refund-subflow" doc:name="Process Refund" />
+            </when>
+
+            <otherwise>
+                <set-payload value='#[output application/json ---
+                {
+                    jsonrpc: "2.0",
+                    id: payload.id default null,
+                    error: { code: -32601, message: "Method not found: " ++ (payload.method default "unknown") }
+                }]' doc:name="Method Not Found" />
+            </otherwise>
+        </choice>
+
+        <error-handler>
+            <on-error-continue type="APP:UNAUTHORIZED" logException="false" doc:name="Handle Unauthorized">
+                <!-- payload and httpStatus already set -->
+            </on-error-continue>
+            <on-error-continue type="ANY" logException="true" doc:name="Handle Any Error">
+                <set-variable variableName="httpStatus" value="#[500]" doc:name="Set 500" />
+                <set-payload value='#[output application/json --- {jsonrpc: "2.0", id: null, error: {code: -32603, message: "Internal error: " ++ (error.description default "unknown")}}]' />
+            </on-error-continue>
+        </error-handler>
+    </flow>
+
+    <!-- ── createCase sub-flow ──────────────────────────────────────── -->
+    <sub-flow name="create-case-subflow">
+        <set-variable variableName="caseKey" value="#['case-' ++ vars.args.idempotencyKey]" doc:name="Idempotency key" />
+
+        <try doc:name="Check Idempotency">
+            <os:retrieve key="#[vars.caseKey]" objectStore="IdempotencyStore" doc:name="Check Idempotency" />
+            <set-variable variableName="caseExists" value="#[true]" doc:name="Mark exists" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false">
+                    <set-variable variableName="caseExists" value="#[false]" doc:name="Mark not exists" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <choice doc:name="Already Created?">
+            <when expression="#[vars.caseExists == true]">
+                <set-variable variableName="caseResult" value="#[payload]" doc:name="Use Stored Result" />
+            </when>
+            <otherwise>
+                <choice doc:name="Mock or Real SF">
+                    <when expression="#[p('mock.enabled') == 'true']">
+                        <set-variable variableName="caseResult"
+                            value='#[output application/java ---
+                            {
+                                caseId: "CASE-" ++ (randomInt(90000) + 10000),
+                                caseNumber: "00" ++ (randomInt(900000) + 100000),
+                                status: "New",
+                                createdAt: now() as String { format: "yyyy-MM-dd HH:mm:ss" },
+                                subject: "Refund: " ++ vars.args.orderId ++ " - " ++ vars.args.reason,
+                                decision: vars.args.decision,
+                                refundAmount: vars.args.refundAmount default 0
+                            }]' doc:name="Mock Case" />
+                    </when>
+                    <otherwise>
+                        <set-variable variableName="caseResult" value="#[{caseId: 'SF-NOT-CONFIGURED', error: 'Enable Salesforce connector'}]" doc:name="SF Not Configured" />
+                    </otherwise>
+                </choice>
+                <os:store key="#[vars.caseKey]" objectStore="IdempotencyStore" doc:name="Store Case Result">
+                    <os:value>#[vars.caseResult]</os:value>
+                </os:store>
+            </otherwise>
+        </choice>
+
+        <set-payload value='#[output application/json ---
+        {
+            jsonrpc: "2.0",
+            id: vars.mcpId,
+            result: {
+                content: [{
+                    "type": "text",
+                    text: write(vars.caseResult, "application/json")
+                }]
+            }
+        }]' doc:name="MCP Case Response" />
+    </sub-flow>
+
+    <!-- ── processRefund sub-flow ────────────────────────────────────── -->
+    <sub-flow name="process-refund-subflow">
+        <set-variable variableName="refundKey" value="#['refund-' ++ vars.args.idempotencyKey]" doc:name="Idempotency key" />
+
+        <try doc:name="Check Idempotency">
+            <os:retrieve key="#[vars.refundKey]" objectStore="IdempotencyStore" doc:name="Check Idempotency" />
+            <set-variable variableName="refundExists" value="#[true]" doc:name="Mark exists" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false">
+                    <set-variable variableName="refundExists" value="#[false]" doc:name="Mark not exists" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <choice doc:name="Already Processed?">
+            <when expression="#[vars.refundExists == true]">
+                <set-variable variableName="refundResult" value="#[payload]" doc:name="Use Stored Result" />
+            </when>
+            <otherwise>
+                <choice doc:name="Mock or Real SF">
+                    <when expression="#[p('mock.enabled') == 'true']">
+                        <set-variable variableName="refundResult"
+                            value='#[output application/java ---
+                            {
+                                refundId: "REF-" ++ (randomInt(90000) + 10000),
+                                caseId: vars.args.caseId,
+                                orderId: vars.args.orderId,
+                                customerId: vars.args.customerId,
+                                refundAmount: vars.args.refundAmount,
+                                status: "PROCESSED",
+                                processedAt: now() as String { format: "yyyy-MM-dd HH:mm:ss" },
+                                estimatedCreditDays: 3
+                            }]' doc:name="Mock Refund" />
+                    </when>
+                    <otherwise>
+                        <set-variable variableName="refundResult" value="#[{refundId: 'SF-NOT-CONFIGURED'}]" doc:name="SF Not Configured" />
+                    </otherwise>
+                </choice>
+                <os:store key="#[vars.refundKey]" objectStore="IdempotencyStore" doc:name="Store Refund Result">
+                    <os:value>#[vars.refundResult]</os:value>
+                </os:store>
+            </otherwise>
+        </choice>
+
+        <set-payload value='#[output application/json ---
+        {
+            jsonrpc: "2.0",
+            id: vars.mcpId,
+            result: {
+                content: [{
+                    "type": "text",
+                    text: write(vars.refundResult, "application/json")
+                }]
+            }
+        }]' doc:name="MCP Refund Response" />
+    </sub-flow>
+
+    <!-- ── Health check ─────────────────────────────────────────────── -->
+    <flow name="service-cloud-health">
+        <http:listener config-ref="HTTPListenerConfig" path="/health" allowedMethods="GET" doc:name="GET /health">
+            <http:response statusCode="200">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:response>
+        </http:listener>
+        <set-payload value='#[output application/json --- { status: "UP", app: "service-cloud-mcp", version: "1.0.0", mockMode: p("mock.enabled") }]' />
+    </flow>
+
+</mule>

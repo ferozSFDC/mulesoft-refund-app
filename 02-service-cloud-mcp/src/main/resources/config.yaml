@@ -1,0 +1,15 @@
+http:
+  port: "8082"
+
+mock:
+  enabled: "true"
+
+salesforce:
+  username: "CHANGE_ME"
+  password: "CHANGE_ME"
+  securityToken: "CHANGE_ME"
+  consumerKey: "CHANGE_ME"
+  consumerSecret: "CHANGE_ME"
+
+mcp:
+  bearer: "CHANGE_ME"

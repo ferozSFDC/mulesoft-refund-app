@@ -1,0 +1,224 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xsi:schemaLocation="
+          http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+          http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!-- ═══════════════════════════════════════════════════════════════
+         MCP JSON-RPC endpoint  POST /mcp
+         Implements MCP protocol spec 2024-11-05 (HTTP transport).
+    ═══════════════════════════════════════════════════════════════ -->
+    <flow name="customer-360-mcp-main">
+        <http:listener config-ref="HTTPListenerConfig" path="/mcp" allowedMethods="POST" doc:name="POST /mcp">
+            <http:response statusCode="#[vars.httpStatus default 200]">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:response>
+        </http:listener>
+
+        <set-variable variableName="httpStatus" value="#[200]" doc:name="Default 200" />
+
+        <!-- Bearer token validation -->
+        <choice doc:name="Validate Bearer Token">
+            <when expression="#[attributes.headers.'authorization' != ('Bearer ' ++ p('mcp.bearer'))]">
+                <set-variable variableName="httpStatus" value="#[401]" doc:name="Set 401" />
+                <set-payload value='#[output application/json --- {jsonrpc: "2.0", id: payload.id default null, error: {code: -32000, message: "Unauthorized: invalid Bearer token"}}]'
+                             doc:name="Unauthorized" />
+                <raise-error type="APP:UNAUTHORIZED" description="Invalid token" />
+            </when>
+        </choice>
+
+        <!-- JSON-RPC method router -->
+        <choice doc:name="Route MCP Method">
+
+            <when expression='#[payload.method == "initialize"]'>
+                <set-payload doc:name="Initialize Response"
+                    value='#[output application/json ---
+                    {
+                        jsonrpc: "2.0",
+                        id: payload.id,
+                        result: {
+                            protocolVersion: "2024-11-05",
+                            capabilities: { tools: { listChanged: false } },
+                            serverInfo: { name: "customer-360-mcp", version: "1.0.0" }
+                        }
+                    }]' />
+            </when>
+
+            <when expression='#[payload.method == "tools/list"]'>
+                <set-payload doc:name="Tools List"
+                    value='#[output application/json ---
+                    {
+                        jsonrpc: "2.0",
+                        id: payload.id,
+                        result: {
+                            tools: [
+                                {
+                                    name: "getCustomerProfile",
+                                    description: "Retrieve a customer 360 profile from Salesforce Data Cloud including loyalty tier, lifetime value, total refunds YTD, and account status.",
+                                    inputSchema: {
+                                        "type": "object",
+                                        properties: {
+                                            customerId: { "type": "string", description: "Salesforce Contact or Account ID (e.g. CUST-12345)" }
+                                        },
+                                        required: ["customerId"]
+                                    }
+                                },
+                                {
+                                    name: "getRefundHistory",
+                                    description: "Retrieve a customer refund history from Salesforce Data Cloud for the past N days.",
+                                    inputSchema: {
+                                        "type": "object",
+                                        properties: {
+                                            customerId: { "type": "string", description: "Salesforce Contact ID" },
+                                            days: { "type": "integer", description: "Look-back window in days (default 365)", "default": 365 }
+                                        },
+                                        required: ["customerId"]
+                                    }
+                                }
+                            ]
+                        }
+                    }]' />
+            </when>
+
+            <when expression='#[payload.method == "tools/call" and payload.params.name == "getCustomerProfile"]'>
+                <set-variable variableName="customerId" value="#[payload.params.arguments.customerId]" doc:name="Set customerId" />
+                <set-variable variableName="mcpId" value="#[payload.id]" doc:name="Set mcpId" />
+                <flow-ref name="get-customer-profile-subflow" doc:name="Get Customer Profile" />
+            </when>
+
+            <when expression='#[payload.method == "tools/call" and payload.params.name == "getRefundHistory"]'>
+                <set-variable variableName="customerId" value="#[payload.params.arguments.customerId]" doc:name="Set customerId" />
+                <set-variable variableName="lookbackDays" value="#[payload.params.arguments.days default 365]" doc:name="Set lookbackDays" />
+                <set-variable variableName="mcpId" value="#[payload.id]" doc:name="Set mcpId" />
+                <flow-ref name="get-refund-history-subflow" doc:name="Get Refund History" />
+            </when>
+
+            <otherwise>
+                <set-payload doc:name="Method Not Found"
+                    value='#[output application/json ---
+                    {
+                        jsonrpc: "2.0",
+                        id: payload.id default null,
+                        error: { code: -32601, message: "Method not found: " ++ (payload.method default "unknown") }
+                    }]' />
+            </otherwise>
+        </choice>
+
+        <error-handler>
+            <on-error-continue type="APP:UNAUTHORIZED" logException="false" doc:name="Handle Unauthorized">
+                <!-- payload and httpStatus already set before raise-error -->
+            </on-error-continue>
+            <on-error-continue type="ANY" logException="true" doc:name="Handle Any Error">
+                <set-variable variableName="httpStatus" value="#[500]" doc:name="Set 500" />
+                <set-payload doc:name="Error Body"
+                    value='#[output application/json ---
+                    {
+                        jsonrpc: "2.0",
+                        id: null,
+                        error: {
+                            code: -32603,
+                            message: "Internal error: " ++ (error.description default "unknown error")
+                        }
+                    }]' />
+            </on-error-continue>
+        </error-handler>
+    </flow>
+
+    <!-- ── getCustomerProfile sub-flow ──────────────────────────────── -->
+    <sub-flow name="get-customer-profile-subflow">
+        <choice doc:name="Mock or Real Data Cloud">
+            <when expression="#[p('mock.enabled') == 'true']">
+                <set-payload doc:name="Mock Customer Profile"
+                    value='#[output application/json ---
+                    {
+                        jsonrpc: "2.0",
+                        id: vars.mcpId,
+                        result: {
+                            content: [{
+                                "type": "text",
+                                text: write({
+                                    customerId: vars.customerId,
+                                    name: "Sarah Connor",
+                                    email: "sarah.c@northwind.com",
+                                    tier: "GOLD",
+                                    lifetimeValue: 4820.50,
+                                    totalRefundsYTD: 120.00,
+                                    totalRefundsLifetime: 340.00,
+                                    totalRefundsCount: 2,
+                                    joinDate: "2021-03-15",
+                                    accountStatus: "ACTIVE",
+                                    recentOrderCount: 15,
+                                    averageOrderValue: 321.37
+                                }, "application/json")
+                            }]
+                        }
+                    }]' />
+            </when>
+            <otherwise>
+                <set-payload doc:name="Error Response"
+                    value='#[output application/json ---
+                    {
+                        jsonrpc: "2.0",
+                        id: vars.mcpId,
+                        error: { code: -32000, message: "Data Cloud connector not configured. Set mock.enabled=true or configure DataCloudConfig." }
+                    }]' />
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- ── getRefundHistory sub-flow ────────────────────────────────── -->
+    <sub-flow name="get-refund-history-subflow">
+        <choice doc:name="Mock or Real Data Cloud">
+            <when expression="#[p('mock.enabled') == 'true']">
+                <set-payload doc:name="Mock Refund History"
+                    value='#[output application/json ---
+                    {
+                        jsonrpc: "2.0",
+                        id: vars.mcpId,
+                        result: {
+                            content: [{
+                                "type": "text",
+                                text: write({
+                                    customerId: vars.customerId,
+                                    lookbackDays: vars.lookbackDays,
+                                    totalCount: 1,
+                                    totalAmount: 89.99,
+                                    refunds: [{
+                                        orderId: "ORD-5512",
+                                        amount: 89.99,
+                                        reason: "Wrong item shipped",
+                                        date: "2025-03-01",
+                                        status: "APPROVED",
+                                        resolutionDays: 2
+                                    }]
+                                }, "application/json")
+                            }]
+                        }
+                    }]' />
+            </when>
+            <otherwise>
+                <set-payload doc:name="Error Response"
+                    value='#[output application/json ---
+                    {
+                        jsonrpc: "2.0",
+                        id: vars.mcpId,
+                        error: { code: -32000, message: "Data Cloud connector not configured." }
+                    }]' />
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- ── Health check ─────────────────────────────────────────────── -->
+    <flow name="customer-360-health">
+        <http:listener config-ref="HTTPListenerConfig" path="/health" allowedMethods="GET" doc:name="GET /health">
+            <http:response statusCode="200">
+                <http:headers>#[{"Content-Type": "application/json"}]</http:headers>
+            </http:response>
+        </http:listener>
+        <set-payload value='#[output application/json --- { status: "UP", app: "customer-360-mcp", version: "1.0.0", mockMode: p("mock.enabled") }]' doc:name="Health Response" />
+    </flow>
+
+</mule>

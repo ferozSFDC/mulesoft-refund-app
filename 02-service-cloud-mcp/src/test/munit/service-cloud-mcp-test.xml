@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xsi:schemaLocation="
+          http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+          http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+          http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd
+          http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+    <munit:config name="service-cloud-mcp-test" />
+
+    <!-- Test 1: createCase is idempotent -->
+    <munit:test name="test-create-case-idempotency" description="Second call with same idempotencyKey returns same Case ID">
+        <munit:behavior>
+            <set-variable variableName="args" value='#[{customerId: "CUST-001", orderId: "ORD-999", reason: "Test", decision: "APPROVED", refundAmount: 50.00, idempotencyKey: "ORD-999-CUST-001-TEST"}]' />
+            <set-variable variableName="mcpId" value='"test-idem-1"' />
+        </munit:behavior>
+        <munit:execution>
+            <flow-ref name="create-case-subflow" />
+            <set-variable variableName="firstResult" value="#[payload]" />
+            <flow-ref name="create-case-subflow" />
+            <set-variable variableName="secondResult" value="#[payload]" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that
+                expression="#[output application/java --- vars.firstResult.result.content[0].text == vars.secondResult.result.content[0].text]"
+                is="#[MunitTools::equalTo(true)]"
+                message="Idempotent: both calls must return identical content" />
+        </munit:validation>
+    </munit:test>
+
+    <!-- Test 2: processRefund returns PROCESSED status in mock mode -->
+    <munit:test name="test-process-refund-mock" description="processRefund returns PROCESSED status">
+        <munit:behavior>
+            <set-variable variableName="args" value='#[{caseId: "CASE-99999", customerId: "CUST-001", orderId: "ORD-555", refundAmount: 49.99, idempotencyKey: "ORD-555-CUST-001-MUNIT"}]' />
+            <set-variable variableName="mcpId" value='"test-refund-1"' />
+        </munit:behavior>
+        <munit:execution>
+            <flow-ref name="process-refund-subflow" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that
+                expression="#[output application/java --- payload.result.content[0].type]"
+                is="#[MunitTools::equalTo('text')]"
+                message="Result content type must be text" />
+        </munit:validation>
+    </munit:test>
+
+</mule>
